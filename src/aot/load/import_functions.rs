@@ -16,7 +16,7 @@ use crate::load::react_compiler::module_items::finish_file;
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 enum Argument {
-    Parameter,
+    Parameter(Atom),
     Specifier(Atom),
 }
 
@@ -106,10 +106,10 @@ fn is_identifier(name: &[u8]) -> bool {
 fn read_import(text: &[u8]) -> Option<&[u8]> {
     let skip = |text| skip_spaces(text).map(|it| it.0);
     let argument = skip(skip(skip(text)?.strip_prefix(b"import")?)?.strip_prefix(b"(")?)?;
-    let length = match *argument.first()? {
-        quote @ (b'"' | b'\'') => {
+    let length = match argument.split_first()? {
+        (&quote @ (b'"' | b'\''), quoted) => {
             let is_end = |&byte: &u8| byte == quote || matches!(byte, b'\\' | b'\n' | b'\r');
-            let end = 1 + argument[1..].iter().position(is_end)?;
+            let end = 1 + quoted.iter().position(is_end)?;
             if argument[end] != quote {
                 return None;
             }
@@ -148,7 +148,7 @@ fn read_function_body(
     if let Some(parameter) = parameter
         && atoms.bytes(parameter) == argument
     {
-        return Some(Argument::Parameter);
+        return Some(Argument::Parameter(parameter));
     }
     Some(Argument::Specifier(
         atoms.intern(read_plain_string(argument)?),
@@ -255,11 +255,10 @@ impl Writer<'_, '_> {
         self.file.ty(kind, self.pos, self.end)
     }
 
-    fn import(&mut self, parameter: Option<Atom>, argument: Argument) -> ExprKind {
-        let argument = match (argument, parameter) {
-            (Argument::Parameter, Some(parameter)) => self.expression(ExprKind::Ident(parameter)),
-            (Argument::Parameter, None) => unreachable!("only a function has a parameter"),
-            (Argument::Specifier(specifier), _) => {
+    fn import(&mut self, argument: Argument) -> ExprKind {
+        let argument = match argument {
+            Argument::Parameter(parameter) => self.expression(ExprKind::Ident(parameter)),
+            Argument::Specifier(specifier) => {
                 self.file.specifier_uses.push(SpecifierUse {
                     spec: specifier,
                     pos: self.pos,
@@ -295,7 +294,7 @@ impl Writer<'_, '_> {
             Some(name) => self.parameter(name),
             None => Span::EMPTY,
         };
-        let import = self.import(parts.parameter, argument);
+        let import = self.import(argument);
         let import = self.expression(import);
         let statement = self.file.stmt(StmtKind::Return(import), self.pos);
         let body = self.file.list(&[statement]);
@@ -338,7 +337,7 @@ impl Writer<'_, '_> {
         (self.pos, self.end) = (written.pos, written.end);
         let kind = match found.function {
             Some(parts) => self.function(parts, found.argument),
-            None => self.import(None, found.argument),
+            None => self.import(found.argument),
         };
         let expression = match self.file.is_js() {
             true => {

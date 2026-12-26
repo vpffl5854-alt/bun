@@ -898,10 +898,44 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// The type parameters that can be referenced in `scope`, outermost first.
     pub(super) fn type_params_in_scope(&mut self, file: FileId, scope: ScopeId) -> &'p [TypeId] {
-        if scope.is_none() || self.declares_no_type_params(file) {
+        let scope = self.scope_with_same_type_params(file, scope);
+        if scope.is_none() {
             return &[];
         }
         self.cached_outer_type_params(file, scope)
+    }
+
+    /// FOR SPEED: few scopes declare type parameters, so the others share the entries of a scope around them. Returns
+    /// `NONE` if there are no type parameters.
+    fn scope_with_same_type_params(&self, file: FileId, mut scope: ScopeId) -> ScopeId {
+        const MOST_STEPS: usize = 16;
+        if self.declares_no_type_params(file) {
+            return ScopeId::NONE;
+        }
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        for _ in 0..MOST_STEPS {
+            if scope.is_none() || hir.is_js() {
+                break;
+            }
+            let s = &bound.scopes[scope.idx()];
+            match s.kind {
+                ScopeKind::Fn(f) if !hir[f].type_params.is_empty() => break,
+                ScopeKind::Class(_)
+                | ScopeKind::Interface(_)
+                | ScopeKind::TypeAlias(_)
+                | ScopeKind::TypeParams => break,
+                _ => scope = s.parent,
+            }
+        }
+        scope
+    }
+
+    /// True if `func` gets the type parameters of its contextual signature.
+    #[inline]
+    fn may_adopt_type_params(&self, file: FileId, func: FnId) -> bool {
+        self.hir(file)[func].type_params.is_empty()
+            && (self.takes_context(file, func))
+                .is_some_and(|owner| self.is_context_sensitive(file, owner))
     }
 
     /// True if no type parameter is visible in any scope of `file`, including the `this` types of
@@ -958,7 +992,8 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// Maps every type parameter in scope to itself.
     pub fn identity_mapper(&mut self, file: FileId, scope: ScopeId) -> MapperId {
-        if scope.is_none() || self.declares_no_type_params(file) {
+        let scope = self.scope_with_same_type_params(file, scope);
+        if scope.is_none() {
             return MapperId::IDENTITY;
         }
         if let Some(cached) = self.p.identity_mappers.get(&self.task, &(file, scope)) {
@@ -982,7 +1017,7 @@ impl<'p, 's> Checker<'p, 's> {
         scope: ScopeId,
     ) -> MapperId {
         let declared = self.identity_mapper(file, scope);
-        let (hir, bound) = (self.hir(file), self.bound(file));
+        let bound = self.bound(file);
         // FOR SPEED: only a function with a contextual type adopts anything.
         let mut at = scope;
         loop {
@@ -991,8 +1026,7 @@ impl<'p, 's> Checker<'p, 's> {
             }
             let s = &bound.scopes[at.idx()];
             if let ScopeKind::Fn(f) = s.kind
-                && hir[f].type_params.is_empty()
-                && self.takes_context(file, f).is_some()
+                && self.may_adopt_type_params(file, f)
             {
                 break;
             }
@@ -1204,22 +1238,49 @@ impl<'p, 's> Checker<'p, 's> {
         (first == node).then_some(body)
     }
 
-    pub(super) fn identity_mapper_for_node(
+    /// `Provenance` of the type of `node`, a type literal, a function type or a mapped type whose mapper is `mapper`, if
+    /// it has one. `couldContainTypeVariables` is true for such a type whatever it references, so `instantiateType`
+    /// gets to it. Here `instantiate` returns a type without a mapper as it is. That would skip the first
+    /// `getObjectTypeInstantiation` of a type for which `resolves_names_at_first_instantiation`, which resolves names
+    /// if a type parameter is in scope. So that type gets `ObjectFlags::HAS_OTHER_INSTANTIATION`.
+    #[inline]
+    fn provenance_of_node(
         &mut self,
         file: FileId,
-        scope: ScopeId,
         node: TypeNodeId,
-    ) -> MapperId {
-        let referenced = self.possibly_referenced_type_params(file, scope, node);
-        if !self.resolves_names_at_first_instantiation(file, node) {
-            return referenced;
+        mapper: MapperId,
+    ) -> Option<ProvenanceKey<'static>> {
+        if mapper != MapperId::IDENTITY || !self.resolves_names_at_first_instantiation(file, node) {
+            return None;
         }
-        // Every type parameter in scope, so that `instantiate` gets to the type.
-        let all = self.identity_mapper(file, scope);
-        let mut pairs = self.types().mapping(all).to_vec();
-        let referenced = self.types().mapping(referenced).iter();
-        pairs.extend(referenced.filter(|pair| self.types().map(all, pair.0).is_none()));
-        self.mapper_of_pairs(pairs)
+        cold_path();
+        let scope = self.bound(file).type_scope[node.idx()];
+        (self.identity_mapper(file, scope) != MapperId::IDENTITY).then_some(ProvenanceKey {
+            alias: None,
+            origin: OriginKey::None,
+            is_enum: false,
+            stored_under: None,
+            array_clone: ArrayClone::No,
+            has_other_instantiation: true,
+        })
+    }
+
+    /// Interns the type of `node`, a type literal or a mapped type whose mapper is `mapper`, with `provenance_of_node`.
+    #[inline]
+    pub(super) fn intern_type_of_node(
+        &mut self,
+        file: FileId,
+        node: TypeNodeId,
+        origin: Origin,
+        mapper: MapperId,
+    ) -> TypeId {
+        let created = TypeData::Anon { origin, mapper };
+        match self.provenance_of_node(file, node, mapper) {
+            Some(provenance) => self
+                .types()
+                .intern_key_with(TypeKey::Data(&created), &provenance),
+            None => self.intern(created),
+        }
     }
 
     fn mapper_of_pairs(&self, pairs: Vec<(TypeId, TypeId)>) -> MapperId {
@@ -1277,10 +1338,11 @@ impl<'p, 's> Checker<'p, 's> {
             return;
         };
         if self.is_type_checked {
-            if visited != file {
+            if visited != file && self.are_type_errors_read() {
                 self.mark_tainted_from(0);
             }
         } else if self.is_checked_no_later_than(visited, file) {
+            self.note_effect_on_errors_of(file);
             self.task.commit_after_file_only();
         } else if self.reports_semantic_errors(file) {
             let end = super::commit::end_of_check(file);
@@ -1304,16 +1366,7 @@ impl<'p, 's> Checker<'p, 's> {
         if !self.is_resolved_too_late(file, self.hir(file)[node].pos) {
             (self.p.instantiated_below_import_type_arguments.lock()).insert((file, node));
         }
-        let scope = self.bound(file).type_scope[node.idx()];
-        let referenced = self.possibly_referenced_type_params(file, scope, node);
-        let own = self.types().mapping(own).iter();
-        let own = own.filter(|pair| self.types().map(referenced, pair.0).is_some());
-        let own = self.mapper_of_pairs(own.copied().collect());
-        match self.map_mapper(own, mapper) {
-            // `data.instantiations[getTypeInstantiationKey(typeParameters, target.alias, false)] = target`
-            new if new == referenced => self.identity_mapper_for_node(file, scope, node),
-            new => new,
-        }
+        self.map_mapper(own, mapper)
     }
 
     /// `getObjectTypeInstantiation` has got to the type of `node`. For each type parameter in scope,
@@ -1432,7 +1485,7 @@ impl<'p, 's> Checker<'p, 's> {
         let (file, e) = match node {
             InstantiationExpression::TypeNode(file, node) => {
                 let scope = self.bound(file).type_scope[node.idx()];
-                return self.identity_mapper_for_node(file, scope, node);
+                return self.possibly_referenced_type_params(file, scope, node);
             }
             InstantiationExpression::Expr(file, e) => (file, e),
         };
@@ -1465,8 +1518,7 @@ impl<'p, 's> Checker<'p, 's> {
         while scope.is_some() {
             let s = &bound.scopes[scope.idx()];
             if let ScopeKind::Fn(f) = s.kind
-                && hir[f].type_params.is_empty()
-                && self.takes_context(file, f).is_some()
+                && self.may_adopt_type_params(file, f)
                 && match hir[f].body {
                     FnBody::Block(stmts) => hir
                         .ids(stmts)
@@ -2349,7 +2401,7 @@ impl<'p, 's> Checker<'p, 's> {
         theirs: (FileId, Span<TypeParamId>),
         own: (FileId, Span<TypeParamId>),
     ) -> TypeId {
-        if !self.has_type_variables(ty) {
+        if self.is_closed_type(ty) {
             return ty;
         }
         let mut pairs = Vec::with_capacity(theirs.1.len());
@@ -2363,19 +2415,54 @@ impl<'p, 's> Checker<'p, 's> {
         self.instantiate(ty, mapper)
     }
 
+    /// The type parameter list that `tp` is in.
+    fn type_params_declared_with(&self, file: FileId, tp: TypeParamId) -> Span<TypeParamId> {
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let scope = bound.type_param_scope[tp.idx()];
+        match scope.is_some().then(|| bound.scopes[scope.idx()].kind) {
+            Some(ScopeKind::Fn(f)) => hir[f].type_params,
+            Some(ScopeKind::Class(c)) => hir[c].type_params,
+            Some(ScopeKind::Interface(i)) => hir[i].type_params,
+            _ => Span::new(tp.0, 1),
+        }
+    }
+
+    /// The outer type parameters that the constraints and defaults of `param` and its siblings can mention. Empty for a
+    /// clone whose mapper already has them.
+    pub(super) fn unmapped_outer_type_params(&mut self, param: TypeId) -> Vec<TypeId> {
+        let TypeData::TypeParam(file, tp, mapper) = *self.data(param) else {
+            return Vec::new();
+        };
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let scope = bound.type_param_scope[tp.idx()];
+        if scope.is_none()
+            || (self.types().mapping(mapper).iter())
+                .any(|pair| self.flags(pair.0) & tf::TYPE_PARAMETER != 0)
+        {
+            return Vec::new();
+        }
+        let outer = self.identity_mapper(file, bound.scopes[scope.idx()].parent);
+        let referenced: SmallVec<[MapperId; 4]> = (self.type_params_declared_with(file, tp).iter())
+            .flat_map(|it| [hir[it].constraint, hir[it].default])
+            .filter(|node| node.is_some() && outer != MapperId::IDENTITY)
+            .map(|node| self.identity_mapper_of_declared_for_node(file, scope, node))
+            .collect();
+        (self.mapping_in_declaration_order(outer).iter())
+            .map(|pair| pair.0)
+            .filter(|&it| {
+                referenced
+                    .iter()
+                    .any(|&by| self.types().map(by, it).is_some())
+            })
+            .collect()
+    }
+
     /// `instantiateSignatureEx`, the mapper assigned to a cloned type parameter: the mappings of
     /// `enclosing_mapper`, plus the clones for the type parameters declared in the same list as `tp`.
     /// `getUniqueTypeParameters`: its mapper only has the renamed type parameters. The others are
     /// the clones for `enclosing_mapper` without the new names.
     fn clone_mapper(&self, file: FileId, tp: TypeParamId, enclosing_mapper: MapperId) -> MapperId {
-        let (hir, bound) = (self.hir(file), self.bound(file));
-        let scope = bound.type_param_scope[tp.idx()];
-        let list = match scope.is_some().then(|| bound.scopes[scope.idx()].kind) {
-            Some(ScopeKind::Fn(f)) => hir[f].type_params,
-            Some(ScopeKind::Class(c)) => hir[c].type_params,
-            Some(ScopeKind::Interface(i)) => hir[i].type_params,
-            _ => Span::new(tp.0, 1),
-        };
+        let (hir, list) = (self.hir(file), self.type_params_declared_with(file, tp));
         let mapping = self.types().mapping(enclosing_mapper);
         // The entries of a renamed clone: its new name, and the serial that distinguishes its
         // clones (`renamed_type_param`, `unique_type_params`).
@@ -2496,7 +2583,7 @@ impl<'p, 's> Checker<'p, 's> {
                     };
                     // `newDeferredTypeMapper`: the type arguments aren't resolved unless the
                     // constraint references a type parameter.
-                    let constraint = if self.has_type_variables(declared) {
+                    let constraint = if !self.is_closed_type(declared) {
                         let actual = self.types_from_nodes(file, args);
                         let filled = self.fill_type_args(&params, &actual);
                         let mapper = self.mapper_from(&params, &filled);
@@ -2581,7 +2668,7 @@ impl<'p, 's> Checker<'p, 's> {
             let has_other_default = innermost.is_some_and(|innermost| innermost.0 != param);
             let mut measurements = self.unfinished_measurements.iter();
             let is_measuring = measurements.any(|it| it.stack_height >= height);
-            self.task.hold_back();
+            self.note_state_was_read();
             // The measurement gets its result all the same, and it's one that no other task may take before the commit.
             self.has_uncommitted_measurement_cycle |= is_measuring;
             if has_other_default
@@ -3542,8 +3629,9 @@ impl<'p, 's> Checker<'p, 's> {
                 }),
                 (None, TypeNodeKind::Tuple(elems)) => Some(TypeData::Tuple {
                     elems: arguments,
-                    flags: self
-                        .list_of(elems.iter().map(|e| tuple_element_info(file, hir, &hir[e]))),
+                    flags: self.packed_list_of(
+                        elems.iter().map(|e| tuple_element_info(file, hir, &hir[e])),
+                    ),
                     readonly,
                 }),
                 (None, _) => None,
@@ -3611,7 +3699,7 @@ impl<'p, 's> Checker<'p, 's> {
         scope: ScopeId,
         node: TypeNodeId,
     ) -> TypeArguments<'s> {
-        let mapper = self.identity_mapper_for_node(file, scope, node);
+        let mapper = self.possibly_referenced_type_params(file, scope, node);
         TypeArguments::deferred_in(file, node, mapper, self.arena)
     }
 
@@ -3773,11 +3861,13 @@ impl<'p, 's> Checker<'p, 's> {
                 self.intersection_with_alias(&members, alias)
             }
             TypeNodeKind::Fn(func) => {
-                let mapper = self.identity_mapper_for_node(file, scope, node);
-                self.intern_key(TypeKey::Fns {
-                    decls: &[(file, func)],
-                    mapper,
-                })
+                let mapper = self.possibly_referenced_type_params(file, scope, node);
+                let decls = &[(file, func)];
+                let key = TypeKey::Fns { decls, mapper };
+                match self.provenance_of_node(file, node, mapper) {
+                    Some(provenance) => self.types().intern_key_with(key, &provenance),
+                    None => self.intern_key(key),
+                }
             }
             TypeNodeKind::Object(members) => {
                 // `emptyTypeLiteralType`, unless it's the body of an alias. That of a generic alias is instantiated like
@@ -3791,21 +3881,16 @@ impl<'p, 's> Checker<'p, 's> {
                     };
                 }
                 self.get_members_of_type_literal(file, members);
-                let mapper = self.identity_mapper_for_node(file, scope, node);
-                self.intern(TypeData::Anon {
-                    origin: Origin::TypeLiteral(file, node),
-                    mapper,
-                })
+                let mapper = self.possibly_referenced_type_params(file, scope, node);
+                self.intern_type_of_node(file, node, Origin::TypeLiteral(file, node), mapper)
             }
             TypeNodeKind::Mapped(m) => {
                 // `getTypeFromMappedTypeNode` sets `links.resolvedType` before it resolves the
                 // constraint of the key.
                 if (self.mapped_type_nodes_in_progress.iter()).any(|it| it.1 == (file, node)) {
-                    let mapper = self.identity_mapper_for_node(file, scope, node);
-                    return self.intern(TypeData::Anon {
-                        origin: Origin::Mapped(file, node),
-                        mapper,
-                    });
+                    let mapper = self.possibly_referenced_type_params(file, scope, node);
+                    let origin = Origin::Mapped(file, node);
+                    return self.intern_type_of_node(file, node, origin, mapper);
                 }
                 // The constraint is resolved eagerly, through the key's base constraint
                 // (`hasNonCircularBaseConstraint`), which detects a cycle through a type alias.
@@ -3815,14 +3900,14 @@ impl<'p, 's> Checker<'p, 's> {
                     .push((height, (file, node)));
                 self.base_constraint(key);
                 self.mapped_type_nodes_in_progress.pop();
-                let mapper = self.identity_mapper_for_node(file, scope, node);
+                let mapper = self.possibly_referenced_type_params(file, scope, node);
                 self.instantiate_mapped(file, node, mapper)
             }
             TypeNodeKind::Cond { .. } => {
                 if hir.is_js() {
                     self.resolve_names_in_conditional_type(file, scope, node);
                 }
-                let mapper = self.identity_mapper_for_node(file, scope, node);
+                let mapper = self.possibly_referenced_type_params(file, scope, node);
                 self.conditional_type(file, node, mapper)
             }
             TypeNodeKind::Infer(param) => self.declared_type_of_type_parameter(file, param),
@@ -4939,7 +5024,7 @@ impl<'p, 's> Checker<'p, 's> {
         names: &[Atom],
         e: ExprId,
     ) -> TypeId {
-        let Some(&first) = names.first() else {
+        let Some((&first, rest)) = names.split_first() else {
             return TypeId::UNRESOLVED;
         };
         let mut ty = if first == known::this && e.is_some() {
@@ -4958,7 +5043,7 @@ impl<'p, 's> Checker<'p, 's> {
                 None => return TypeId::UNRESOLVED,
             }
         };
-        for &name in &names[1..] {
+        for &name in rest {
             ty = self
                 .type_of_property(ty, name)
                 .unwrap_or(TypeId::UNRESOLVED);
@@ -5075,6 +5160,14 @@ impl<'p, 's> Checker<'p, 's> {
     /// The type parameters that haven't been instantiated yet.
     #[inline]
     pub fn sig_type_params(&mut self, sig: SigId) -> List<'p, TypeId> {
+        if self.sig_facts(sig).contains(SigFacts::NO_TYPE_PARAMETERS) {
+            return List::default();
+        }
+        self.possible_sig_type_params(sig)
+    }
+
+    /// `sig_type_params` for a signature that may have some.
+    fn possible_sig_type_params(&mut self, sig: SigId) -> List<'p, TypeId> {
         let recent = self.recent_sig_type_params[sig.0 as usize % RECENT_SIGS];
         if recent.0 == sig {
             return List::Permanent(recent.1);
@@ -5487,6 +5580,9 @@ impl<'p, 's> Checker<'p, 's> {
         params: &[SigParam],
         count: usize,
     ) {
+        if self.sig_facts(sig).contains(SigFacts::NO_TYPE_PARAMETERS) {
+            return;
+        }
         let (file, func, mapper) = match *self.types().sig(sig) {
             SigData::Decl { file, func, mapper }
                 if !self.trees_of_any_file(file).hir[func]
@@ -6415,7 +6511,16 @@ impl<'p, 's> Checker<'p, 's> {
     /// `signature.thisParameter`: its type and the signature that declares it. A context-sensitive
     /// function without a `this` parameter takes its contextual signature's
     /// (`assignContextualParameterTypes`: `createSymbolWithType(context.thisParameter, nil)`).
+    #[inline]
     pub(super) fn sig_this_parameter(&mut self, sig: SigId) -> Option<(TypeId, SigId)> {
+        if self.sig_facts(sig).contains(SigFacts::NO_THIS_PARAMETER) {
+            return None;
+        }
+        self.possible_sig_this_parameter(sig)
+    }
+
+    /// `sig_this_parameter` for a signature that may have one.
+    fn possible_sig_this_parameter(&mut self, sig: SigId) -> Option<(TypeId, SigId)> {
         let (file, func, mapper) = match *self.types().sig(sig) {
             SigData::WithReturn { sig: inner, .. } => {
                 cold_path();
@@ -6489,6 +6594,9 @@ impl<'p, 's> Checker<'p, 's> {
     /// `getTypePredicateOfSignature`
     #[inline]
     pub fn sig_predicate(&mut self, sig: SigId) -> Option<Predicate> {
+        if self.sig_facts(sig).contains(SigFacts::NO_TYPE_PREDICATE) {
+            return None;
+        }
         match self.cached_type_predicate(sig) {
             Some(cached) => cached,
             None => self.derive_and_cache_type_predicate(sig),

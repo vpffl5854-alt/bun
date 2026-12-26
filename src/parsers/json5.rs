@@ -14,9 +14,13 @@ use bun_core::StackCheck;
 // `is_identifier_start/_part` landed in `bun_core::lexer`; route through there.
 use bun_alloc::{ArenaVec as BumpVec, ArenaVecExt as _};
 use bun_ast::{E, Expr, G};
-use bun_ast::{Loc, Log, Source};
-use bun_core::lexer as identifier;
+use bun_ast::{Loc, Log, Source, usize2loc};
 use bun_core::strings;
+
+/// What an unquoted key is made of; used by `JSON5.stringify` to quote the keys the parser would reject.
+pub mod identifier {
+    pub use bun_core::lexer::{is_identifier_part, is_identifier_start};
+}
 
 /// Whose rules say where a `//` comment ends.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -297,9 +301,7 @@ impl Error {
                 _ => AddToLogError::StackOverflow,
             });
         };
-        let loc = Loc {
-            start: i32::try_from(pos).expect("int cast"),
-        };
+        let loc = usize2loc(pos);
         log.add_error(Some(source), loc, msg);
         Ok(())
     }
@@ -414,9 +416,7 @@ impl<'a> JSON5Parser<'a> {
                     if self.pos < self.source.len() {
                         return Err(ParseError::UnexpectedCharacter);
                     }
-                    self.token.loc = Loc {
-                        start: i32::try_from(self.pos).expect("int cast"),
-                    };
+                    self.token.loc = usize2loc(self.pos);
                     break 'next TokenData::Eof;
                 }
                 // Whitespace — skip without setting loc
@@ -434,73 +434,53 @@ impl<'a> JSON5Parser<'a> {
                 }
                 // Structural
                 b'{' => {
-                    self.token.loc = Loc {
-                        start: i32::try_from(self.pos).expect("int cast"),
-                    };
+                    self.token.loc = usize2loc(self.pos);
                     self.pos += 1;
                     break 'next TokenData::LeftBrace;
                 }
                 b'}' => {
-                    self.token.loc = Loc {
-                        start: i32::try_from(self.pos).expect("int cast"),
-                    };
+                    self.token.loc = usize2loc(self.pos);
                     self.pos += 1;
                     break 'next TokenData::RightBrace;
                 }
                 b'[' => {
-                    self.token.loc = Loc {
-                        start: i32::try_from(self.pos).expect("int cast"),
-                    };
+                    self.token.loc = usize2loc(self.pos);
                     self.pos += 1;
                     break 'next TokenData::LeftBracket;
                 }
                 b']' => {
-                    self.token.loc = Loc {
-                        start: i32::try_from(self.pos).expect("int cast"),
-                    };
+                    self.token.loc = usize2loc(self.pos);
                     self.pos += 1;
                     break 'next TokenData::RightBracket;
                 }
                 b':' => {
-                    self.token.loc = Loc {
-                        start: i32::try_from(self.pos).expect("int cast"),
-                    };
+                    self.token.loc = usize2loc(self.pos);
                     self.pos += 1;
                     break 'next TokenData::Colon;
                 }
                 b',' => {
-                    self.token.loc = Loc {
-                        start: i32::try_from(self.pos).expect("int cast"),
-                    };
+                    self.token.loc = usize2loc(self.pos);
                     self.pos += 1;
                     break 'next TokenData::Comma;
                 }
                 b'+' => {
-                    self.token.loc = Loc {
-                        start: i32::try_from(self.pos).expect("int cast"),
-                    };
+                    self.token.loc = usize2loc(self.pos);
                     self.pos += 1;
                     break 'next TokenData::Number(self.scan_signed_value(false)?);
                 }
                 b'-' => {
-                    self.token.loc = Loc {
-                        start: i32::try_from(self.pos).expect("int cast"),
-                    };
+                    self.token.loc = usize2loc(self.pos);
                     self.pos += 1;
                     break 'next TokenData::Number(self.scan_signed_value(true)?);
                 }
                 // Strings
                 b'"' | b'\'' => {
-                    self.token.loc = Loc {
-                        start: i32::try_from(self.pos).expect("int cast"),
-                    };
+                    self.token.loc = usize2loc(self.pos);
                     break 'next TokenData::String(self.scan_string()?);
                 }
                 // Numbers
                 b'0'..=b'9' | b'.' => {
-                    self.token.loc = Loc {
-                        start: i32::try_from(self.pos).expect("int cast"),
-                    };
+                    self.token.loc = usize2loc(self.pos);
                     break 'next TokenData::Number(self.scan_number()?);
                 }
                 // Comments — skipped, unless `as_written` makes them tokens
@@ -511,9 +491,7 @@ impl<'a> JSON5Parser<'a> {
                         0
                     };
                     if self.as_written {
-                        self.token.loc = Loc {
-                            start: i32::try_from(self.pos).expect("int cast"),
-                        };
+                        self.token.loc = usize2loc(self.pos);
                     }
                     if n == b'/' {
                         self.pos += 2;
@@ -534,27 +512,21 @@ impl<'a> JSON5Parser<'a> {
                 }
                 c => {
                     if c == b't' {
-                        self.token.loc = Loc {
-                            start: i32::try_from(self.pos).expect("int cast"),
-                        };
+                        self.token.loc = usize2loc(self.pos);
                         break 'next if self.scan_keyword(b"true") {
                             TokenData::Boolean(true)
                         } else {
                             TokenData::Identifier(self.scan_identifier()?)
                         };
                     } else if c == b'f' {
-                        self.token.loc = Loc {
-                            start: i32::try_from(self.pos).expect("int cast"),
-                        };
+                        self.token.loc = usize2loc(self.pos);
                         break 'next if self.scan_keyword(b"false") {
                             TokenData::Boolean(false)
                         } else {
                             TokenData::Identifier(self.scan_identifier()?)
                         };
                     } else if c == b'n' {
-                        self.token.loc = Loc {
-                            start: i32::try_from(self.pos).expect("int cast"),
-                        };
+                        self.token.loc = usize2loc(self.pos);
                         break 'next if self.scan_keyword(b"null") {
                             TokenData::Null
                         } else {
@@ -566,9 +538,7 @@ impl<'a> JSON5Parser<'a> {
                         || c == b'$'
                         || c == b'\\'
                     {
-                        self.token.loc = Loc {
-                            start: i32::try_from(self.pos).expect("int cast"),
-                        };
+                        self.token.loc = usize2loc(self.pos);
                         break 'next TokenData::Identifier(self.scan_identifier()?);
                     } else if c >= 0x80 {
                         // Multi-byte: check whitespace first, then identifier
@@ -578,9 +548,7 @@ impl<'a> JSON5Parser<'a> {
                             self.pos += usize::from(mb);
                             continue 'next;
                         }
-                        self.token.loc = Loc {
-                            start: i32::try_from(self.pos).expect("int cast"),
-                        };
+                        self.token.loc = usize2loc(self.pos);
                         let Some(cp) = self.read_codepoint() else {
                             return Err(ParseError::UnexpectedCharacter);
                         };

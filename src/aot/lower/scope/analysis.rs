@@ -6,7 +6,7 @@ use bun_sema::bind::{CodeUnit, ScopeId, SymbolId};
 use bun_sema::check::aot::FunctionRef;
 use bun_sema::hir::{ExprId, FnId, MemberId, StmtId};
 use bun_sema::program::FileId;
-use bun_sema::util::SharedSort;
+use bun_sema::util::{SharedSort, find_by_key};
 
 use super::ScopeSlot;
 use super::walk::Wrapper;
@@ -228,11 +228,6 @@ pub(crate) struct ScopeAnalysis {
     pub(super) wrapper: Wrapper,
 }
 
-pub(super) fn find_by_key<K: Copy + Ord, V: Copy>(list: &[(K, V)], key: K) -> Option<V> {
-    let index = list.binary_search_by_key(&key, |entry| entry.0).ok()?;
-    Some(list[index].1)
-}
-
 #[inline]
 pub(super) fn sort_unique<T: NumberKey + PartialEq>(list: &mut Vec<T>) {
     if list.len() > 1 {
@@ -314,7 +309,7 @@ impl ScopeAnalysis {
         Some(calls[index].1)
     }
 
-    #[inline]
+    #[inline(never)]
     pub(in crate::lower) fn placement(&self, binding: BindingRef) -> Option<Placement> {
         match binding {
             BindingRef::Symbol(symbol) => match self.forms.get(symbol.idx()) {
@@ -504,6 +499,7 @@ mod tests {
             ScopeSlot::Class(ClassSlot::StaticField(MemberId(3))),
             ScopeSlot::Class(ClassSlot::PrivateMethod(MemberId(1))),
             ScopeSlot::Class(ClassSlot::DecoratorState),
+            ScopeSlot::Class(ClassSlot::TokenOfMorePrivateNames(MemberId(1))),
         ];
         let mut bindings = vec![
             BindingRef::Symbol(SymbolId(0)),

@@ -217,12 +217,10 @@ impl JestPrettyFormat {
                     }
 
                     fmt.format::<W, true>(tag, writer, this_value, global)?;
-                    if fmt.remaining_values.is_empty() {
+                    let Some(&next_value) = fmt.remaining_values.split_off_first() else {
                         break;
-                    }
-
-                    this_value = fmt.remaining_values[0];
-                    fmt.remaining_values = &fmt.remaining_values[1..];
+                    };
+                    this_value = next_value;
                 }
                 if level == MessageLevel::Error {
                     let _ = writer.write_all(pretty_fmt_const!(true, "<r>").as_bytes());
@@ -239,12 +237,10 @@ impl JestPrettyFormat {
                     }
 
                     fmt.format::<W, false>(tag, writer, this_value, global)?;
-                    if fmt.remaining_values.is_empty() {
+                    let Some(&next_value) = fmt.remaining_values.split_off_first() else {
                         break;
-                    }
-
-                    this_value = fmt.remaining_values[0];
-                    fmt.remaining_values = &fmt.remaining_values[1..];
+                    };
+                    this_value = next_value;
                 }
             }
 
@@ -273,7 +269,7 @@ pub(crate) mod visited {
     // `HashMap<JSValue, ()>` is a foreign type, so we cannot impl the foreign
     // `ObjectPoolType` trait on it directly (orphan rule). A `#[repr(transparent)]`
     // newtype with `Deref`/`DerefMut` keeps every call site (`.clear()`,
-    // `.get_or_put()`, `.remove()`, `mem::take`) unchanged.
+    // `.insert()`, `.remove()`, `mem::take`) unchanged.
     #[repr(transparent)]
     #[derive(Default)]
     pub(crate) struct Map(pub(crate) HashMap<JSValue, ()>);
@@ -671,12 +667,19 @@ impl<'a> Formatter<'a> {
                         break;
                     }
 
+                    enum Specifier {
+                        String,
+                        Double,
+                        Any,
+                        Object,
+                        Integer,
+                    }
                     let token = match slice[i as usize] {
-                        b's' => Tag::String,
-                        b'f' => Tag::Double,
-                        b'o' => Tag::Undefined,
-                        b'O' => Tag::Object,
-                        b'd' | b'i' => Tag::Integer,
+                        b's' => Specifier::String,
+                        b'f' => Specifier::Double,
+                        b'o' => Specifier::Any,
+                        b'O' => Specifier::Object,
+                        b'd' | b'i' => Specifier::Integer,
                         _ => {
                             i += 1;
                             continue;
@@ -693,28 +696,24 @@ impl<'a> Formatter<'a> {
                     let next_value = self.remaining_values[0];
                     self.remaining_values = &self.remaining_values[1..];
                     let r = match token {
-                        Tag::String => self.print_as::<W, { Tag::String }, ENABLE_ANSI_COLORS>(
+                        Specifier::String => self.print_as::<W, { Tag::String }, ENABLE_ANSI_COLORS>(
                             writer.ctx, next_value, next_value.js_type(),
                         ),
-                        Tag::Double => self.print_as::<W, { Tag::Double }, ENABLE_ANSI_COLORS>(
+                        Specifier::Double => self.print_as::<W, { Tag::Double }, ENABLE_ANSI_COLORS>(
                             writer.ctx, next_value, next_value.js_type(),
                         ),
-                        Tag::Object => self.print_as::<W, { Tag::Object }, ENABLE_ANSI_COLORS>(
+                        Specifier::Object => self.print_as::<W, { Tag::Object }, ENABLE_ANSI_COLORS>(
                             writer.ctx, next_value, next_value.js_type(),
                         ),
-                        Tag::Integer => self.print_as::<W, { Tag::Integer }, ENABLE_ANSI_COLORS>(
+                        Specifier::Integer => self.print_as::<W, { Tag::Integer }, ENABLE_ANSI_COLORS>(
                             writer.ctx, next_value, next_value.js_type(),
                         ),
-
-                        // undefined is overloaded to mean the '%o" field
-                        Tag::Undefined => match Tag::get(next_value, global_this) {
+                        Specifier::Any => match Tag::get(next_value, global_this) {
                             Ok(tag) => self.format::<W, ENABLE_ANSI_COLORS>(
                                 tag, writer.ctx, next_value, global_this,
                             ),
                             Err(_) => return,
                         },
-
-                        _ => unreachable!(),
                     };
                     if r.is_err() {
                         return;
@@ -1121,8 +1120,7 @@ impl<'a> Formatter<'a> {
                 self.map_node = ManuallyDrop::new(Some(node));
             }
 
-            let entry = self.map.get_or_put(value).expect("unreachable");
-            if entry.found_existing {
+            if self.map.insert(value, ()).is_some() {
                 writer.write_all(
                     pretty_fmt_const!(ENABLE_ANSI_COLORS, "<r><cyan>[Circular]<r>").as_bytes(),
                 );
@@ -1843,9 +1841,11 @@ impl<'a> Formatter<'a> {
                                 Err(_) => b"",
                             }
                         };
-                        if out_buf.len() > 2 {
+                        if let [_, inner @ .., _] = out_buf
+                            && !inner.is_empty()
+                        {
                             // trim the quotes
-                            out_buf = &out_buf[1..out_buf.len() - 1];
+                            out_buf = inner;
                         }
 
                         writer.print(format_args!(
@@ -1872,11 +1872,16 @@ impl<'a> Formatter<'a> {
                         JSValue::UNDEFINED
                     };
 
-                    let event_type = match EVENT_TYPE_MAP
+                    enum Printed {
+                        Message,
+                        Error,
+                    }
+                    let event_type = EVENT_TYPE_MAP
                         .from_js(self.global_this, event_type_value)?
-                        .unwrap_or(EventType::Unknown)
-                    {
-                        evt @ (EventType::MessageEvent | EventType::ErrorEvent) => evt,
+                        .unwrap_or(EventType::Unknown);
+                    let printed = match event_type {
+                        EventType::MessageEvent => Printed::Message,
+                        EventType::ErrorEvent => Printed::Error,
                         _ => {
                             return self.print_as::<W, { Tag::Object }, ENABLE_ANSI_COLORS>(
                                 writer.ctx, value, JSType::Event,
@@ -1926,8 +1931,8 @@ impl<'a> Formatter<'a> {
                             }
                         }
 
-                        match event_type {
-                            EventType::MessageEvent => {
+                        match printed {
+                            Printed::Message => {
                                 this.write_indent(writer.ctx).expect("unreachable");
                                 writer.print(format_args!(
                                     "{}data{}:{} ",
@@ -1945,7 +1950,7 @@ impl<'a> Formatter<'a> {
                                 )?;
                                 writer.write_all(b", \n");
                             }
-                            EventType::ErrorEvent => {
+                            Printed::Error => {
                                 if let Some(data) =
                                     value.fast_get(this.global_this, jsc::BuiltinName::Error)?
                                 {
@@ -1964,7 +1969,6 @@ impl<'a> Formatter<'a> {
                                     writer.write_all(b"\n");
                                 }
                             }
-                            _ => unreachable!(),
                         }
                     }
 
@@ -2071,10 +2075,7 @@ impl<'a> Formatter<'a> {
                             if let Some(children) = children_prop {
                                 let tag = Tag::get(children, this.global_this)?;
 
-                                let print_children =
-                                    matches!(tag.tag, Tag::String | Tag::JSX | Tag::Array);
-
-                                if print_children {
+                                'children: {
                                     'print_children: {
                                         match tag.tag {
                                             Tag::String => {
@@ -2164,7 +2165,7 @@ impl<'a> Formatter<'a> {
                                                 this.write_indent(writer.ctx)
                                                     .expect("unreachable");
                                             }
-                                            _ => unreachable!(),
+                                            _ => break 'children,
                                         }
 
                                         writer.write_all(b"</");
@@ -3227,6 +3228,9 @@ pub(crate) fn write_name_of_matcher(global: &JSGlobalObject, value: JSValue, out
 
 #[optimize(size)]
 fn deep_merge_array(global: &JSGlobalObject, target: JSValue, source: JSValue, format: SnapshotFormat) -> JsResult<JSValue> {
+    if !bun_core::StackCheck::init().is_safe_to_recurse() {
+        return Err(global.throw_stack_overflow());
+    }
     let is_vitest = format == SnapshotFormat::Vitest;
     let merged = JSValue::create_empty_array(global, 0)?;
     // Vitest declares `target = []` and `source = []`, so undefined means empty.
@@ -3699,10 +3703,9 @@ impl Formatter<'_> {
         let start = out.len();
         if value.is_empty_or_undefined_or_null() {
             out.extend_from_slice(if value.is_null() { b"null" } else { b"undefined" });
-        } else if value.is_boolean() {
-            out.extend_from_slice(if value.to_boolean() { b"true" } else { b"false" });
-        } else if value.is_number() {
-            let number = value.as_number();
+        } else if let Some(boolean) = value.get_boolean() {
+            out.extend_from_slice(if boolean { b"true" } else { b"false" });
+        } else if let Some(number) = value.get_number() {
             if number == 0.0 && number.is_sign_negative() {
                 out.push(b'-');
             }
@@ -4000,7 +4003,7 @@ impl Formatter<'_> {
         let function = member(global, collection, method)?;
         let max_width = self.max_width;
         let rest = if has_size && self.snapshot_format == SnapshotFormat::Vitest {
-            Some(member(global, collection, "size")?).filter(|size| size.is_number()).map(|size| size.as_number() - f64::from(max_width))
+            member(global, collection, "size")?.get_number().map(|size| size - f64::from(max_width))
         } else {
             None
         };
@@ -4085,7 +4088,7 @@ impl Formatter<'_> {
         let calls = member(global, member(global, mock_function, "mock")?, "calls")?;
         let length = member(global, calls, "length")?;
         // Vitest: `length !== 0`. Jest: `length > 0`.
-        let has_calls = if is_vitest { !length.is_number() || length.as_number() != 0.0 } else { to_number(global, length)? > 0.0 };
+        let has_calls = if is_vitest { length.get_number() != Some(0.0) } else { to_number(global, length)? > 0.0 };
         if !has_calls {
             return Ok(());
         }
@@ -4591,25 +4594,13 @@ impl JestPrettyFormat {
         if is_same_file || !utils.serializers_of_file.get().contains(&true) {
             return Ok(Some(serializers));
         }
-
-        let of_file = utils.serializers_of_file.replace(Vec::new());
-        let kept = JSValue::create_empty_array(global, 0)?;
-        let mut count = 0;
-        let mut iter = serializers.array_iterator(global)?;
-        for is_of_file in of_file {
-            let Some(serializer) = iter.next()? else { break };
-            if !is_of_file {
-                kept.put_index(global, count, serializer)?;
-                count += 1;
-            }
-        }
-        utils.serializers_of_file.set(vec![false; count as usize]);
-        if count == 0 {
-            js_ExpectMatcherUtils::snapshot_serializers_set_cached(utils_value, global, JSValue::ZERO);
-            return Ok(None);
-        }
-        js_ExpectMatcherUtils::snapshot_serializers_set_cached(utils_value, global, kept);
-        Ok(Some(kept))
+        expect::Expect::drop_registered_by_file(
+            global,
+            utils_value,
+            serializers,
+            &utils.serializers_of_file,
+            js_ExpectMatcherUtils::snapshot_serializers_set_cached,
+        )
     }
 
     pub(crate) fn printer(

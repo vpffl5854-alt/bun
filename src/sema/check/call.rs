@@ -606,6 +606,8 @@ impl<'p, 's> Checker<'p, 's> {
         self.last_call_outcome = CallOutcome::Chosen;
         self.resolutions_with_unused_result += u32::from(is_assigned);
         let cycles = self.cycles;
+        let (start, end) = (self.hir(file)[call].pos, self.hir(file)[call].end);
+        let outer_call = self.types().enter_call(CallSpan { file, start, end });
         let resolved = self.resolve_signature(file, call);
         // `resolveUntypedCall`
         let is_untyped_in_cycle =
@@ -621,6 +623,7 @@ impl<'p, 's> Checker<'p, 's> {
             self.calls_with_own_instantiation.push((file, call));
         }
         let resolved = self.with_return_type_of_call(file, call, resolved);
+        self.types().leave_call(outer_call);
         self.calls_with_own_instantiation.truncate(marked);
         self.pop_resolved_meanwhile();
         // `getResolvedSignature`: `links.resolvedSignature != c.resolvingSignature`, "this inner
@@ -778,6 +781,7 @@ impl<'p, 's> Checker<'p, 's> {
             if (under, of) == (at, serial) {
                 (self.p.context_checked).insert(&self.task, function, assigned, Stored::new());
                 self.context_checked_here.insert(function);
+                self.note_function_checked(function.0, function.1);
                 if let Some(this) = assigned_this {
                     let hir = self.hir(function.0);
                     let name = (function.0, hir[hir[function.1].this_param].pat);
@@ -2053,13 +2057,14 @@ impl<'p, 's> Checker<'p, 's> {
                     let mapper = self.mapper_from(&type_params, &filled);
                     check_candidate = self.instantiate_sig(candidate, mapper);
                 } else {
-                    let mut context =
-                        Box::new(Inference::for_params(&type_params, Some(candidate)));
+                    let mut context = Inference::of_candidate(&type_params, candidate);
                     context.any_default = self.hir(s.file).is_js();
                     // A recursive resolution of a call with one candidate skips the constraints, which could
                     // otherwise be circular.
                     context.no_constraint_checks =
                         s.is_recursive_resolution && s.candidates.len() == 1;
+                    context.is_second_pass =
+                        relation == Relation::Assignable && s.candidates.len() > 1;
                     let check_mode = s.arg_check_mode | CheckMode::SKIP_GENERIC_FUNCTIONS;
                     let mapper = self.infer_type_arguments(s, candidate, check_mode, &mut context);
                     if context.skipped_generic_function {
@@ -2210,6 +2215,8 @@ impl<'p, 's> Checker<'p, 's> {
                         != Some(contextual_type)
                         || self.is_contextual_type_newly_created(contextual_type)
                 };
+                // The source that all the candidates of `context` are from.
+                let mut source_of_candidates = None;
                 if !is_from_binding_pattern {
                     // `getMapperFromContext(cloneInferenceContext(outerContext, InferenceFlagsNoDefault))`
                     let instantiated_type = outer_context
@@ -2229,12 +2236,14 @@ impl<'p, 's> Checker<'p, 's> {
                         }
                         _ => instantiated_type,
                     };
+                    let was_blank = context.is_blank();
                     self.infer(
                         context,
                         inference_source_type,
                         inference_target_type,
                         PRIORITY_RETURN,
                     );
+                    source_of_candidates = was_blank.then_some(inference_source_type);
                 }
                 // `returnMapper`, which instantiates the contextual types of the arguments. At this priority its
                 // candidates are alternatives: several make a union, and the constraint removes those it rejects.
@@ -2248,6 +2257,12 @@ impl<'p, 's> Checker<'p, 's> {
                     }
                     None => contextual_type,
                 };
+                if source_of_candidates == Some(return_source_type)
+                    && self.is_large_and_repeatable(context)
+                {
+                    context.return_context = Self::clone_inferred_part_of_context(context);
+                    return;
+                }
                 self.infer(
                     &mut return_context,
                     return_source_type,
@@ -3248,6 +3263,7 @@ impl<'p, 's> Checker<'p, 's> {
             context: None,
         });
         let outer = self.suspend_recheck();
+        self.reset_instantiation_count();
         let ty = self.check_expression_again(file, e);
         self.end_recheck(outer);
         self.inference_contexts.pop();
@@ -3471,12 +3487,12 @@ impl<'p, 's> Checker<'p, 's> {
             && enclosing_mapper != MapperId::IDENTITY
         {
             // A clone has one if the declared type parameter does. No instantiation is requested
-            // for a default that doesn't reference a type parameter or is itself a type parameter.
+            // for a default that no mapper changes or that is itself a type parameter.
             let declared = self.type_param(file, tp);
             match self.default_of_type_param(declared) {
                 None => return false,
                 Some(default)
-                    if !self.has_type_variables(default)
+                    if self.is_closed_type(default)
                         || matches!(
                             self.data(default),
                             TypeData::TypeParam(..) | TypeData::ThisParam(_)

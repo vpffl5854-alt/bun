@@ -89,7 +89,7 @@ impl World {
         match value {
             Value::Unknown => "?".into(),
             Value::Int(bits) => bits.to_string(),
-            Value::Bytes(start, _) => format!("\"{}\"", start.escape_ascii()),
+            Value::Bytes(start, ..) => format!("\"{}\"", start.escape_ascii()),
             Value::Adt(def, variant, items) => {
                 let items = list(items, |it| self.show_value(it));
                 format!("{}#{variant}({items})", self.name(*def))
@@ -170,7 +170,7 @@ impl World {
                 _ = writeln!(out, "    {text}{}", from(stmt.span));
             }
             let text = match &data.term {
-                Term::Goto(_) => "goto".into(),
+                Term::Goto(..) => "goto".into(),
                 Term::Return => "return".into(),
                 Term::Unreachable => "unreachable".into(),
                 Term::Opaque(_) => "opaque".into(),

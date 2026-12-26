@@ -101,14 +101,13 @@ const operations: Record<string, readonly [number, number]> = {
   writev: [4, 3],
 };
 
-/** `StringOrBuffer::into_js` of bytes that the operation owns. */
+/** `StringOrBytes::fs_to_js` of bytes that the operation owns. */
 const textOrBytes = table.union(table.string, table.instance("Buffer")).fresh;
 const stats = table.union(table.instance("Stats"), table.instance("BigIntStats")).fresh;
 const statsIfFound = table.union(table.instance("Stats"), table.instance("BigIntStats"), table.undefined).fresh;
 
 /** What `FsReturn::fs_to_js` makes of the `ret::*` of the operation (node_fs.rs), where that is not `undefined`. */
 const results: Record<string, table.TableType> = {
-  access: table.strictNull,
   exists: table.bool,
   fstat: stats,
   lstat: statsIfFound,
@@ -174,6 +173,14 @@ export const lstatSync = syncFunction("lstat");
 export const readdirSync = syncFunction("readdir");
 export const readFileSync = syncFunction("readFile");
 export const statSync = syncFunction("stat");
+
+/** For a path under which the system finds no file: the bytes that the executable holds, or the path on disk that the program means. */
+export const findEmbeddedFile = b.fn({
+  args: { path: b.string.utf8 },
+  returns: b.any.returning("Buffer", "string", "undefined"),
+  capability: "js",
+  throws: true,
+});
 
 /** `fs.createReadStream` / `fs.createWriteStream`'s `windowsHandle`. Windows only. */
 export const windowsHandleToFd = b.fn({ args: { handle: b.any }, returns: b.i32, capability: "js", throws: true });
