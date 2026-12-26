@@ -703,7 +703,7 @@ fn access_in_graph(
             sys::Error::from_code(E::EACCES, sys::Tag::access).with_path(path)
         ));
     }
-    Some(Ok(Null))
+    Some(Ok(()))
 }
 
 /// A writable copy of `contents`.
@@ -1382,12 +1382,7 @@ mod _async_tasks {
             Ok(JSValue::js_boolean(self))
         }
     }
-    impl FsReturn for Null {
-        #[inline]
-        fn fs_to_js(self, _global: &JSGlobalObject) -> JsResult<JSValue> {
-            Ok(JSValue::NULL)
-        }
-    }
+
     impl FsReturn for Stats {
         #[inline]
         fn fs_to_js(self, global: &JSGlobalObject) -> JsResult<JSValue> {
@@ -4354,20 +4349,27 @@ impl StringOrBytes {
     }
 }
 
-/// For use in `Return`'s definitions to act as `void` while returning `null` to JavaScript
-pub(crate) struct Null;
-
 pub(crate) mod ret {
     use super::*;
 
-    pub(crate) type Access = Null;
+    /// For use in `Return`'s definitions to act as `void` while returning `null` to JavaScript
+    #[allow(dead_code)]
+    pub(crate) struct Null;
+
+    impl FsReturn for Null {
+        #[inline]
+        fn fs_to_js(self, _global: &JSGlobalObject) -> JsResult<JSValue> {
+            Ok(JSValue::NULL)
+        }
+    }
+
+    pub(crate) type Access = ();
     pub(crate) type AppendFile = ();
     pub(crate) type Close = ();
     pub(crate) type CopyFile = ();
     pub(crate) type Cp = ();
     pub(crate) type Exists = bool;
     pub(crate) type Fchmod = ();
-    pub(crate) type Chmod = ();
     pub(crate) type Fchown = ();
     pub(crate) type Fdatasync = ();
     pub(crate) type Fstat = Stats;
@@ -4389,6 +4391,7 @@ pub(crate) mod ret {
     pub(crate) struct Read {
         pub(crate) bytes_read: u64, /* u52 */
     }
+
     impl Read {
         pub(crate) fn to_js(&self, _: &JSGlobalObject) -> JSValue {
             JSValue::js_number_from_uint64(self.bytes_read)
@@ -4499,9 +4502,11 @@ pub(crate) mod ret {
     pub(crate) type Unlink = ();
     pub(crate) type Watch = JSValue;
     pub(crate) type Utimes = ();
+    pub(crate) type Chmod = ();
     pub(crate) type Chown = ();
     pub(crate) type Lutimes = ();
     pub(crate) type Writev = Write;
+
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -4558,7 +4563,7 @@ impl NodeFS {
             args.path.slice_z(&mut self.sync_error_buf)
         };
         match sys::access(path, args.mode.as_int()) {
-            Ok(_) => Ok(Null),
+            Ok(_) => Ok(()),
             Err(err) => {
                 if !graph_may_answer_for(p) {
                     return Err(err.with_path(p));
@@ -4569,7 +4574,7 @@ impl NodeFS {
                     return result;
                 }
                 if is_missing_error(&err) && (mode & sys::posix::W_OK) == 0 && is_source_path(p) {
-                    return Ok(Null);
+                    return Ok(());
                 }
                 Err(err.with_path(p))
             }
